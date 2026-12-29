@@ -1,6 +1,8 @@
+import { resolveKey } from '@/lib/resolve-key'
 import type { NextRequest } from 'next/server'
 import { z } from 'zod'
 import { runEvaluation } from '@/lib/agents/orchestrator'
+import { streamMessage } from '@/lib/agents/anthropic-client'
 import { SSEWriter } from '@/lib/sse/encoder'
 
 export const runtime = 'nodejs'
@@ -14,7 +16,7 @@ const bodySchema = z.object({
     .trim()
     .min(20, 'Weekly update must be at least 20 characters')
     .max(2000),
-  apiKey: z.string().trim().regex(/^sk-/, 'API key must start with sk-').optional(),
+  apiKey: z.string().trim().optional(),
 })
 
 export async function POST(req: NextRequest): Promise<Response> {
@@ -41,17 +43,20 @@ export async function POST(req: NextRequest): Promise<Response> {
     )
   }
 
-  // 3. Resolve API key. Priority: body > Authorization header > server env.
-  //    The server-side env key powers the zero-onboarding demo experience.
-  //    A user-supplied key still wins (lets power users bring their own).
-  const headerKey = req.headers
-    .get('authorization')
-    ?.replace(/^Bearer\s+/i, '')
-    .trim()
-  const apiKey =
-    parsed.data.apiKey || headerKey || process.env.ANTHROPIC_API_KEY
+  // 3. A configured key alone must never enable shared billing.
+  const apiKey = resolveKey(parsed.data.apiKey, req.headers.get('authorization'), {
+    PANEL_ALLOW_SERVER_KEY: process.env.PANEL_ALLOW_SERVER_KEY,
+    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+  })
 
-  if (!apiKey || !apiKey.startsWith('sk-')) {
+  if (!apiKey) {
+    return Response.json(
+      { error: 'Enter your Anthropic API key. This server has no shared key enabled.' },
+      { status: 401 },
+    )
+  }
+
+  if (!apiKey.startsWith('sk-')) {
     return Response.json(
       { error: 'Missing or invalid Anthropic API key. Provide one in the form.' },
       { status: 401 },
@@ -71,7 +76,7 @@ export async function POST(req: NextRequest): Promise<Response> {
   // readable side. The orchestrator handles its own errors via SSE events.
   void (async () => {
     try {
-      await runEvaluation(input, apiKey, writer, req.signal)
+      await runEvaluation(input, apiKey, writer, req.signal, streamMessage)
     } finally {
       await writer.close()
     }

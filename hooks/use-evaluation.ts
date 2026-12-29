@@ -1,5 +1,6 @@
 'use client'
 
+import { readEvaluation } from '@/lib/sse/read'
 import { useCallback, useRef, useState } from 'react'
 
 export type AgentKey = 'vc' | 'cto' | 'customer' | 'execution'
@@ -34,30 +35,6 @@ function initialAgents(): Record<AgentKey, AgentState> {
 }
 
 type StartInput = { idea: string; weeklyUpdate: string; apiKey?: string }
-
-type ParsedFrame = { event: string; data: Record<string, unknown> }
-
-function parseFrame(raw: string): ParsedFrame | null {
-  let event = 'message'
-  let data = ''
-  for (const line of raw.split('\n')) {
-    if (line.startsWith('event:')) {
-      event = line.slice(6).trim()
-    } else if (line.startsWith('data:')) {
-      // Append (preserve possible multi-line data) — typically single-line for us.
-      data += line.slice(5).trimStart()
-    }
-  }
-  if (!data) return null
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(data)
-  } catch {
-    return null
-  }
-  if (typeof parsed !== 'object' || parsed === null) return null
-  return { event, data: parsed as Record<string, unknown> }
-}
 
 function asString(v: unknown): string {
   return typeof v === 'string' ? v : ''
@@ -101,7 +78,6 @@ export function useEvaluation() {
     setSynthesis(initialAgent())
     setGlobalError(null)
 
-    // Omit apiKey from the body when empty so the server falls back to its env key.
     const requestBody: Record<string, string> = {
       idea: input.idea,
       weeklyUpdate: input.weeklyUpdate,
@@ -118,10 +94,10 @@ export function useEvaluation() {
         body: JSON.stringify(requestBody),
         signal: controller.signal,
       })
-    } catch (err) {
+    } catch {
       if (controller.signal.aborted) return
       setStatus('error')
-      setGlobalError(err instanceof Error ? err.message : 'Network error')
+      setGlobalError('Could not reach the evaluation server.')
       return
     }
 
@@ -139,11 +115,6 @@ export function useEvaluation() {
     }
 
     setStatus('streaming')
-
-    const reader = res.body.getReader()
-    const decoder = new TextDecoder()
-    let buf = ''
-    let sawError = false
 
     const applyEvent = (event: string, data: Record<string, unknown>) => {
       switch (event) {
@@ -207,7 +178,6 @@ export function useEvaluation() {
           break
         }
         case 'error': {
-          sawError = true
           const stage = asString(data.stage)
           const message = asString(data.message) || 'Unknown error'
           if (stage === 'synthesis') {
@@ -233,27 +203,20 @@ export function useEvaluation() {
     }
 
     try {
-      while (true) {
-        const { value, done } = await reader.read()
-        if (done) break
-        buf += decoder.decode(value, { stream: true })
-        let idx = buf.indexOf('\n\n')
-        while (idx >= 0) {
-          const raw = buf.slice(0, idx)
-          buf = buf.slice(idx + 2)
-          const frame = parseFrame(raw)
-          if (frame) applyEvent(frame.event, frame.data)
-          idx = buf.indexOf('\n\n')
-        }
-      }
-    } catch (err) {
+      const result = await readEvaluation(res.body, applyEvent)
+      if (!controller.signal.aborted) setStatus(result)
+    } catch {
       if (controller.signal.aborted) return
       setStatus('error')
-      setGlobalError(err instanceof Error ? err.message : 'Stream error')
-      return
+      setGlobalError('The evaluation stream was interrupted. Results may be incomplete.')
+      const stop = (state: AgentState): AgentState =>
+        state.status === 'streaming' ? { ...state, status: 'error', error: 'Interrupted' } : state
+      setSynthesis(stop)
+      setAgents((prev) => ({
+        vc: stop(prev.vc), cto: stop(prev.cto),
+        customer: stop(prev.customer), execution: stop(prev.execution),
+      }))
     }
-
-    if (!sawError) setStatus('done')
   }, [])
 
   return { status, agents, synthesis, globalError, start, cancel, reset }

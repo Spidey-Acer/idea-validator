@@ -1,12 +1,13 @@
 # Panel — Architecture & Design Blueprint
 
+> Original design notes. Some proposed files, prompts and deployment estimates differ from the implementation. See [README](README.md) for current behavior and checks.
 > Startup validation tool. Four Claude agents evaluate (1) your idea and (2) what you actually shipped this week, in sequence, streaming live.
 
 ---
 
 ## 0. Executive Summary
 
-**Panel** is a stateless, single-page Next.js 14 App Router application deployed to Vercel. It accepts two text inputs (the idea + the weekly shipped report) plus a user-supplied Anthropic API key, then runs a **sequential chain of four Claude agents** whose outputs feed forward into each next agent. A fifth call (the **Synthesizer**, on Opus) reads all four agent transcripts and produces a final verdict. The entire run is streamed to the browser over a **single SSE connection** so the user watches each agent think in real time.
+**Panel** is a stateless, single-page Next.js 14 App Router application targeting Vercel. It accepts two text inputs (the idea + the weekly shipped report) plus a user-supplied Anthropic API key, then runs a **sequential chain of four Claude agents** whose outputs feed forward into each next agent. A fifth call (the **Synthesizer**, on Opus) reads all four agent transcripts and produces a final verdict. The entire run is streamed to the browser over a **single SSE connection** so the user watches each agent think in real time.
 
 **Key architectural choices and why:**
 
@@ -15,7 +16,7 @@
 | Runtime | Vercel Functions, Node.js (Fluid Compute) | Need full `@anthropic-ai/sdk`. Edge isn't required and adds friction. Fluid Compute gives us 300s default timeout — plenty for 5 sequential streams. |
 | Streaming protocol | Server-Sent Events (one POST → text/event-stream) | Unidirectional server→client is the exact shape we need. No WebSocket overhead. Plays well with Vercel function streaming. |
 | State | None (stateless per request) | Spec demands no DB. Session lives entirely in the React tree until refresh. |
-| API key | Sent per-request in `Authorization` header; never logged, never stored server-side | Spec requires user-supplied. Lets the demo bypass quota provisioning. |
+| API key | Browser sends it in the POST body. Saving is opt-in. | The route uses a server key only with explicit configuration. |
 | Agent chain | **Sequential**, cumulative context (each agent sees all prior outputs) | The whole point: a coach should know what the VC said. A linear pipe makes the synthesis prompt trivial and keeps total tokens predictable. |
 | Output format | Strict markdown sections with named headers (`## Verdict`, `## Top Risk`, ...) | Human-readable in the UI **and** machine-parseable for the synthesizer. No JSON-in-stream pain. |
 | Agent model | `claude-sonnet-4-6` for the four agents | Fast, high quality, ~3-5× cheaper than Opus. Good role-play. |
@@ -36,7 +37,7 @@
 │                                                                    │
 │  ┌──────────────┐   ┌───────────────┐   ┌──────────────────────┐ │
 │  │ ApiKeyInput  │   │   IdeaForm    │   │  ProgressRail (4+1)  │ │
-│  │ localStorage │   │ idea+shipped  │   │ vc → tech → cust →   │ │
+│  │ page memory  │   │ idea+shipped  │   │ vc → tech → cust →   │ │
 │  └──────┬───────┘   └───────┬───────┘   │  exec → synth        │ │
 │         │                   │           └──────────┬───────────┘ │
 │         │                   ▼                      │             │
@@ -52,14 +53,14 @@
 │  └─────────────────────────────────────────────────────────┘    │
 └─────────────────────────────┬──────────────────────────────────────┘
                               │  HTTPS, single SSE stream
-                              │  Authorization: Bearer sk-ant-...
+                              │  apiKey in JSON body
                               ▼
 ┌────────────────────────────────────────────────────────────────────┐
 │              VERCEL FUNCTION  /api/evaluate  (Node)                │
 │                                                                    │
 │  ┌──────────────────────────────────────────────────────────┐   │
 │  │ 1. validate(body) via zod  ─►  reject 400 on bad input  │   │
-│  │ 2. extract api key from Authorization header            │   │
+│  │ 2. resolve body key, header or enabled fallback         │   │
 │  │ 3. open ReadableStream → set text/event-stream headers  │   │
 │  │ 4. run orchestrator (async, writes events to stream)    │   │
 │  └──────────────────────────┬───────────────────────────────┘   │
@@ -101,7 +102,7 @@
 
 - **UI layer (`app/page.tsx` + `components/`)**: collects input, manages local API key, renders five panels, owns scroll/animation polish.
 - **Streaming consumer (`hooks/use-evaluation.ts`)**: opens the POST request with `fetch`, reads the response as a `ReadableStream`, parses SSE frames, fans events out via React state keyed by agent name.
-- **API route (`app/api/evaluate/route.ts`)**: validates, authenticates the API key (header only), instantiates the orchestrator, returns the SSE response.
+- **API route (`app/api/evaluate/route.ts`)**: validates, resolves the API key, instantiates the orchestrator, returns the SSE response.
 - **Orchestrator (`lib/agents/orchestrator.ts`)**: pure async function that knows the chain order, builds each prompt with cumulative context, invokes the Anthropic client, writes SSE events to the stream writer it was handed. No knowledge of HTTP — testable.
 - **Prompts module (`lib/agents/prompts.ts`)**: all five system prompts as constants. Single source of truth.
 - **SSE encoder (`lib/sse/encoder.ts`)**: tiny utility that formats `{ event, data }` into the SSE wire protocol and writes UTF-8 bytes.
@@ -122,7 +123,7 @@ panel/
 │           └── route.ts                 # POST → SSE stream
 │
 ├── components/
-│   ├── api-key-input.tsx                # collapsible field, localStorage
+│   ├── api-key-input.tsx                # masked field, optional local storage
 │   ├── idea-form.tsx                    # idea + shipped-this-week textareas + submit
 │   ├── progress-rail.tsx                # 5-step indicator (vc/tech/cust/exec/synth)
 │   ├── agent-panel.tsx                  # generic panel shell (name, role, status, content)
@@ -156,7 +157,7 @@ panel/
 │
 ├── hooks/
 │   ├── use-evaluation.ts                # client-side fetch+SSE consumer, returns state
-│   └── use-local-api-key.ts             # get/set/clear API key in localStorage
+
 │
 ├── public/
 │   └── og.png                           # social card
@@ -176,7 +177,7 @@ panel/
 
 - `lib/agents/` is the testable core. The orchestrator only depends on a "stream writer" interface, not on `Response`. You can unit-test the chain by handing it an in-memory writer.
 - `components/agent-panel.tsx` is generic; the five agents differ only by props (name, role, accent color, content). DRY.
-- `hooks/use-evaluation.ts` is the only place that knows how to parse SSE frames from a `ReadableStream`. The UI never sees raw bytes.
+- `lib/sse/read.ts` is the only place that knows how to parse SSE frames from a `ReadableStream`. The UI never sees raw bytes.
 - No `pages/`, no `_app.tsx` — App Router only.
 - `vercel.json` is fine for v1; you can migrate to `vercel.ts` later if you want dynamic config (see §8).
 
@@ -580,7 +581,7 @@ One endpoint. No GET fallback. SSE is the only mode.
 **Headers:**
 ```
 Content-Type: application/json
-Authorization: Bearer sk-ant-api03-...
+
 Accept: text/event-stream
 ```
 
@@ -588,14 +589,15 @@ Accept: text/event-stream
 ```json
 {
   "idea": "string, 20–2000 chars",
-  "shipped_this_week": "string, 20–2000 chars"
+  "apiKey": "placeholder",
+  "weeklyUpdate": "string, 20–2000 chars"
 }
 ```
 
 **Validation (zod):**
 - `idea`: trimmed, min 20, max 2000.
-- `shipped_this_week`: trimmed, min 20, max 2000.
-- `Authorization`: must start with `Bearer sk-`. Pattern-check only; we don't validate against Anthropic until first call — that call's error becomes the user's error.
+- `weeklyUpdate`: trimmed, min 20, max 2000.
+- The browser supplies `apiKey`. The example value is deliberately invalid. The route also accepts a bearer header.
 
 ### 6.3 Response
 
@@ -668,12 +670,12 @@ Errors fall into three tiers. All three result in a `200 OK` SSE stream that emi
 
 | Tier | Examples | Behavior |
 |---|---|---|
-| **Pre-stream (400/401)** | Missing/malformed body, missing Authorization header | Return JSON error response with appropriate HTTP code. Stream never opens. |
+| **Pre-stream (400/401)** | Missing/malformed body, no available key | Return JSON error response with appropriate HTTP code. Stream never opens. |
 | **Mid-stream Anthropic error** | 401 invalid key, 429 rate limit, 529 overloaded, network drop | Emit `error` event with `stage: 'vc' \| ...`, human-readable message, then emit `done`. Client renders an inline error in the affected panel. |
 | **Mid-stream client abort** | User navigates away or hits cancel | Catch AbortError, do not emit error event (the client is gone), just close stream cleanly. Pass through to Anthropic via signal. |
 
 **Specific Anthropic mappings:**
-- `authentication_error` (401) → message: "Your API key was rejected by Anthropic. Check that it starts with `sk-ant-` and is active."
+- A provider 401 produces a rejection notice without raw provider details.
 - `rate_limit_error` (429) → message: "Rate limited by Anthropic. Wait a few seconds and retry."
 - `overloaded_error` (529) → message: "Claude is overloaded right now. Retry in 30s." Suggest manual retry; do not auto-retry inside the route.
 - Network error → message: "Lost connection to Anthropic mid-stream."
@@ -728,8 +730,8 @@ Use `fetch` (not `EventSource` — EventSource is GET-only and can't send header
 ```
 const res = await fetch('/api/evaluate', {
   method: 'POST',
-  headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-  body: JSON.stringify({ idea, shipped_this_week }),
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ idea, weeklyUpdate, apiKey }),
   signal: abortController.signal,
 })
 
@@ -754,7 +756,7 @@ Mobile-first:
 ┌─────────────────────────────────┐
 │  PANEL                  [info]  │  header, sticky
 ├─────────────────────────────────┤
-│  [API Key ▼] (collapsed if set) │
+│  [Masked key and save option]   │
 ├─────────────────────────────────┤
 │  Idea                           │
 │  ┌─────────────────────────────┐│
@@ -782,11 +784,7 @@ Each agent panel renders streamed markdown progressively (treat partial markdown
 
 ### 7.4 API key UX
 
-- Collapsed by default if a key is present in localStorage.
-- Field type=`password`, with show/hide toggle.
-- "Where to get one" link → `https://console.anthropic.com/`.
-- Stored as plain text in `localStorage` under `panel:api_key`. (Acceptable for a personal-demo: no other site can read it. Document this in the UI and README.)
-- "Clear key" button visible when collapsed.
+New keys stay in page memory unless the visitor selects Save in this browser. Old stored keys require a choice before use. Forget clears the field and removes both storage entries.
 
 ### 7.5 Empty / loading / error states
 
@@ -851,7 +849,7 @@ The 10-minute target assumes the code is being **pasted** from a working bluepri
 
 ### 9.1 Production (Vercel)
 
-**None required.** The demo design is API-key-from-user, so there are no server-side secrets to provision. This is the whole reason it deploys in 10 minutes.
+Public demos should leave the server key and fallback switch unset.
 
 ### 9.2 Optional, for tuning
 
@@ -865,17 +863,9 @@ Set these in Vercel project env vars if you want to swap models or limits withou
 | `PANEL_MAX_TOKENS_SYNTHESIS` | `1200` | Synthesizer output cap |
 | `PANEL_MAX_INPUT_CHARS` | `2000` | Per-field input length cap (enforced server-side) |
 
-### 9.3 Local development convenience
+### 9.3 Private server fallback
 
-In `.env.local` (gitignored), purely for testing without retyping a key:
-
-| Var | Purpose |
-|---|---|
-| `ANTHROPIC_API_KEY` | Fallback key used **only** when `NODE_ENV !== 'production'` AND no `Authorization` header is present. Never read in production. |
-
-`.env.example` should ship documenting this fallback explicitly so a contributor knows it exists but understands it does not work in deployed environments.
-
----
+Only `PANEL_ALLOW_SERVER_KEY=true` enables `ANTHROPIC_API_KEY` fallback. This applies in every environment.
 
 ## 10. Key Architecture Decisions With Reasoning
 
@@ -901,15 +891,11 @@ In `.env.local` (gitignored), purely for testing without retyping a key:
 
 **Why:** No DB by spec. Anything else requires server-side state. The demo's loss-of-connection failure mode is "refresh, paste your idea, re-run" — annoying but acceptable for a demo.
 
-**Tradeoff:** A flaky network = lost work. Mitigations: don't clear inputs on error, persist last input in `sessionStorage`.
+**Tradeoff** — A broken stream leaves partial results in page memory. A retry starts a new run.
 
-### 10.4 API key in `Authorization` header, not request body
+### 10.4 Credential transport
 
-**Decision:** Pass the user's Anthropic key as a Bearer token in the standard auth header.
-
-**Why:** Headers are the conventional location, never logged by default in Vercel access logs (bodies sometimes are), trivially excluded from telemetry.
-
-**Tradeoff:** If a logging middleware ever does log headers, it's exposed. Reasonable mitigation: never install one in this app.
+The UI sends the key in the JSON body. Use HTTPS and exclude request bodies and authorization headers from logs.
 
 ### 10.5 Opus only for synthesis
 
@@ -949,7 +935,7 @@ In `.env.local` (gitignored), purely for testing without retyping a key:
 
 5. **Markdown rendering of partial code blocks.** If an agent emits a triple-backtick fence mid-stream, naive markdown renderers may render the rest of the stream as code. **Mitigation:** the prompts don't ask for code, but defensively close any open fences in a post-chunk normalization step inside `agent-stream.tsx`.
 
-6. **localStorage for the key.** Accepted for demo. Document plainly in the UI.
+6. **Browser storage.** Opt-in only. Same-origin scripts can read a saved key.
 
 ---
 

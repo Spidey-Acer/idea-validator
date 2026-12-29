@@ -15,26 +15,34 @@ npm install
 npm run dev
 ```
 
-Open <http://localhost:3000>, paste your Anthropic API key (it's stored in your browser only), fill the two textareas, click **Convene the panel**.
+Open <http://localhost:3000>, enter a key, fill in both fields and select **Convene the committee**. Use only a host you trust and HTTPS for remote use.
 
-> Dev convenience: if you set `ANTHROPIC_API_KEY` in `.env.local`, the API route will fall back to it when the request body has no key. **This fallback is ignored in production.**
+## Where your data goes
 
-## Deploy to Vercel
+- **Key.** Panel keeps a new key in page memory by default. **Save in this browser** starts unchecked. Checking it writes a plain-text copy to local storage and restores it on future visits. Scripts on the same origin can read it. Uncheck to remove that copy while keeping the current entry. **Forget** clears both. If an older version saved a key, choose **Use for this page** or **Forget**. Either choice removes the old copy. If storage is blocked, clear site data in browser settings.
+- **Submission.** The browser sends your key, idea and weekly update in the JSON body of a POST to the Panel server. The server uses the key to authenticate with Anthropic. Each model request includes both text fields and all earlier reviews from that run. The key stays out of the prompts. Replies stream back into the page.
+- **Retention.** The app has no results database. Forget cannot recall requests already sent. Hosting services and Anthropic have their own data handling policies. Keep confidential details out of the form and disable request body and authorization logging on the host.
 
-```bash
-npx vercel
-```
+## Server settings and deployment
 
-That's it. No environment variables required in production — the demo expects users to bring their own key.
+The route checks the body key first, then the Authorization header. Only `PANEL_ALLOW_SERVER_KEY=true` enables fallback to `ANTHROPIC_API_KEY`. Both settings are required for fallback, including in local development. With valid text and no available key the server returns HTTP 401 and asks for a key.
 
-(Or push to GitHub and import the repo at <https://vercel.com/new>.)
+Keep the switch unset and the funded key off public demos. Enabling it lets visitors spend against the host account. For a private instance set both in server settings, such as `.env.local`. The switch also works in production.
+
+`npx vercel` is a possible deployment command. Verify streaming, time limits and access to the configured models on the target host.
+
+## Redacted example with fake responses
+
+The offline test submits “A booking tool for [redacted]” and “Interviewed two hosts”. The four reviewers return “Review 1” through “Review 4”. The chair receives all four and returns **PIVOT**.
+
+**Provider cost for this fixture is $0.** A complete live run makes five model calls before retries. Charges depend on model rates and token usage, including earlier replies sent again. A failed run may still incur charges. A provider error stops the chain and marks the affected stage. If the stream closes early, the page flags an incomplete run. Retrying starts from the first reviewer.
 
 ## How it works
 
 ```
 ┌────────────────────────────────────────┐
-│ POST /api/evaluate { idea, weekly,     │
-│                      apiKey }           │
+│ POST /api/evaluate { idea,            │
+│              weeklyUpdate, apiKey }    │
 └────────────────┬───────────────────────┘
                  ▼
         ┌─────────────────┐
@@ -59,17 +67,13 @@ That's it. No environment variables required in production — the demo expects 
         └─────────────────┘
 ```
 
-All five run in a single SSE stream from a single Next.js API route. Cancelling on the client aborts the in-flight Claude call server-side via `AbortSignal`.
+The route uses one server-sent event stream. Cancelling aborts the browser request. The server passes the request signal to the provider SDK.
 
-## Architecture notes
+## Offline checks
 
-- **Sequential, not parallel.** A panel discussion beats four parallel surveys. Each agent reacts to the prior takes.
-- **Markdown-with-named-sections, not JSON.** Streams beautifully token-by-token in the UI and the synthesizer parses prose fine.
-- **Sonnet for the four agents, Opus for synthesis.** Synthesis is the one call where multi-perspective integration matters.
-- **API key in request body.** Sent over HTTPS, never logged, never persisted, never bundled into the client.
-- **Strict TypeScript, no `any`.** Output verified by `npm run typecheck`.
+Run `npm test` with Node 22.18+ for the built-in test runner and TypeScript stripping. The tests use fake streams, storage and provider replies. They need no credentials or installed dependencies. After `npm ci`, run `npm run typecheck` for the whole project.
 
-Full design rationale in [`ARCHITECTURE.md`](./ARCHITECTURE.md).
+See [the design notes](./ARCHITECTURE.md) for background.
 
 ## File layout
 
