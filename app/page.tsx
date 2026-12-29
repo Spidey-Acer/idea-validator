@@ -117,8 +117,7 @@ export default function Page() {
           <aside className="lg:pt-1">
             <ApiKeyInput value={apiKey} onChange={setApiKey} />
             <p className="mt-6 font-mono text-[10.5px] uppercase leading-relaxed tracking-widest text-muted">
-              Stateless. No database. <br />
-              Streams from Anthropic with the key in use.
+              The server sends your idea, weekly update and earlier reviews to Anthropic.
             </p>
           </aside>
         </section>

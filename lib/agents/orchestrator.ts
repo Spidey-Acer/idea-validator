@@ -1,5 +1,5 @@
-import { AGENTS, ORDER, SYNTHESIS_PROMPT } from './prompts'
-import { streamMessage } from './anthropic-client'
+import { AGENTS, ORDER, SYNTHESIS_PROMPT } from './prompts.ts'
+import type { StreamArgs } from './anthropic-client'
 import type { EvaluateInput, PriorOutput } from './types'
 import type { SSEWriter } from '../sse/encoder'
 
@@ -46,7 +46,7 @@ function formatAnthropicError(err: unknown): string {
   if (typeof err === 'object' && err !== null && 'status' in err) {
     const status = (err as { status?: number }).status
     if (status === 401) {
-      return 'Your API key was rejected by Anthropic. Check that it starts with sk-ant- and is active.'
+      return 'Anthropic rejected the API key. Check that it is active.'
     }
     if (status === 403) {
       return 'API key does not have access to the requested model.'
@@ -61,8 +61,7 @@ function formatAnthropicError(err: unknown): string {
       return `Anthropic server error (${status}). Try again shortly.`
     }
   }
-  if (err instanceof Error) return err.message
-  return 'Unknown error during streaming.'
+  return 'The provider stream failed. Please try again.'
 }
 
 /**
@@ -75,6 +74,7 @@ export async function runEvaluation(
   apiKey: string,
   writer: SSEWriter,
   signal: AbortSignal,
+  streamMessage: (args: StreamArgs) => Promise<string>,
 ): Promise<void> {
   const startTime = Date.now()
   const priors: PriorOutput[] = []
